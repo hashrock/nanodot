@@ -11,6 +11,7 @@ import UIKit
 ///   - ダブルタップ: クリップボードを貼り付け（スナップした位置が左上）
 ///   - スポイトのツールのとき: タップ・ドラッグで色を拾う（ドラッグ中は追従し、離した所で決めて直前のツールに戻る）
 /// - 指 2 本: ドラッグで表示を動かす、ピンチで拡大縮小
+///   （指 1 本の操作の途中で 2 本目の指が触れたら、その操作は取り消して表示の操作にする。止めたとき端の近くなら端に寄せる）
 final class StockPadView: UIView, UIGestureRecognizerDelegate {
     let state: PadState
     var editor: Editor { state.editor }
@@ -35,6 +36,10 @@ final class StockPadView: UIView, UIGestureRecognizerDelegate {
     private var didFit = false
     private var scrollStart: CGPoint?
     private var pinchAccum: CGFloat = 0
+    /// 指 1 本の操作を始めたときのマーク位置・ルーペサイズ（2 本指に切り替わったら戻す）
+    private var savedMark: (mark: IntPoint, width: Int, height: Int)?
+    /// いま 1 本指のドラッグか長押しをしているのが指か（Apple Pencil なら、指が触れても取り消さない）
+    private var oneFingerIsDirect = false
     private let margin: CGFloat = 8
 
     private static let zoomLevels: [CGFloat] = [0.125, 0.25, 0.5, 1, 2, 3, 4, 6, 8, 12, 16]
@@ -239,7 +244,47 @@ final class StockPadView: UIView, UIGestureRecognizerDelegate {
     // MARK: - 操作
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        (g === scroll && other === pinch) || (g === pinch && other === scroll)
+        // 2 本指のドラッグとピンチは同時に効かせる。
+        // 1 本指のドラッグ・長押しが先に始まっていても、2 本指の操作が始められるようにする（始まったら 1 本指の操作を取り消す）
+        let twoFinger: [UIGestureRecognizer] = [scroll, pinch]
+        let oneFinger: [UIGestureRecognizer] = [drag, hold]
+        return (twoFinger.contains { $0 === g } && (twoFinger + oneFinger).contains { $0 === other })
+            || (oneFinger.contains { $0 === g } && twoFinger.contains { $0 === other })
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if g === drag || g === hold, !isOneFingerActive {
+            oneFingerIsDirect = touch.type == .direct
+        } else if g === scroll, touch.type == .direct, isOneFingerActive, oneFingerIsDirect {
+            // 指 1 本で操作している途中に 2 本目の指が触れた
+            cancelOneFinger()
+        }
+        return true
+    }
+
+    private var isOneFingerActive: Bool {
+        [drag.state, hold.state].contains { $0 == .began || $0 == .changed }
+    }
+
+    /// 指 1 本の操作を取り消して、始める前の状態に戻す
+    private func cancelOneFinger() {
+        for g in [drag, hold] as [UIGestureRecognizer] where g.state == .began || g.state == .changed {
+            g.isEnabled = false
+            g.isEnabled = true
+        }
+    }
+
+    private func saveMark() {
+        let m = editor.meta
+        savedMark = (m.mark, m.lupeWidth, m.lupeHeight)
+    }
+
+    private func restoreMark() {
+        if let s = savedMark {
+            editor.setLupe(width: s.width, height: s.height)
+            editor.setMark(s.mark)
+        }
+        savedMark = nil
     }
 
     @objc private func handleTap(_ g: UITapGestureRecognizer) {
@@ -268,6 +313,7 @@ final class StockPadView: UIView, UIGestureRecognizerDelegate {
             let t = g.translation(in: self)
             let start = CGPoint(x: p.x - t.x, y: p.y - t.y)
             let s = dot(at: start)
+            saveMark()
             if state.eyedropperActive {
                 interaction = .pick(original: editor.color)
                 editor.pick(at: s)
@@ -285,10 +331,12 @@ final class StockPadView: UIView, UIGestureRecognizerDelegate {
             if case .swap(_, let t?) = interaction { editor.swapMarkRegion(to: t) }
             if case .pick(let original) = interaction, !state.finishEyedropper(at: d) { editor.color = original }
             interaction = .none
+            savedMark = nil
             state.requestDisplay()
         default:
             if case .pick(let original) = interaction { editor.color = original }
             interaction = .none
+            restoreMark()
             state.requestDisplay()
         }
     }
@@ -352,7 +400,23 @@ final class StockPadView: UIView, UIGestureRecognizerDelegate {
             setNeedsDisplay()
         default:
             scrollStart = nil
+            if g.state == .ended { snapToEdges() }
         }
+    }
+
+    /// 表示を止めたとき、シートの端が画面の端の近くにあれば端に揃える（左上のスプライトが半端に隠れないように）
+    private func snapToEdges() {
+        let threshold: CGFloat = 32
+        let c = contentSize
+        var o = imageOrigin
+        if abs(o.x - margin) < threshold { o.x = margin }
+        else if abs(o.x + c.width - margin - bounds.width) < threshold { o.x = bounds.width - c.width + margin }
+        if abs(o.y - margin) < threshold { o.y = margin }
+        else if abs(o.y + c.height - margin - bounds.height) < threshold { o.y = bounds.height - c.height + margin }
+        guard o != imageOrigin else { return }
+        imageOrigin = o
+        clampOrigin()
+        setNeedsDisplay()
     }
 
     @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
@@ -370,6 +434,7 @@ final class StockPadView: UIView, UIGestureRecognizerDelegate {
             scroll.setTranslation(.zero, in: self)
         default:
             pinchAccum = 0
+            if g.state == .ended { snapToEdges() }
         }
     }
 
